@@ -17,6 +17,12 @@
 #
 #   gunshot.mp3     a .357 Magnum pistol shot
 #
+# and the weather's:
+#
+#   rain.mp3        steady rain on concrete, its end crossfaded into its start to loop
+#   thunder-1.mp3   two single thunderclaps
+#   thunder-2.mp3
+#
 #   scripts/build-sounds.sh
 #
 # Sources, all CC0 (public domain):
@@ -27,6 +33,9 @@
 #   https://bigsoundbank.com/screeching-tires-1-s2368.html (Dorian Clair)
 #   https://bigsoundbank.com/car-door-4-s1526.html (Joseph Sardin)
 #   https://bigsoundbank.com/shot-in-357-magnum-9-mm-s0438.html
+#   https://bigsoundbank.com/rain-on-concrete-s1289.html (Joseph Sardin)
+#   https://bigsoundbank.com/thunder-3-s3114.html (Joseph Sardin)
+#   https://bigsoundbank.com/thunder-4-s3115.html (Joseph Sardin)
 set -euo pipefail
 out="$(cd "$(dirname "$0")/.." && pwd)/public/sounds"
 work="$(mktemp -d)"
@@ -39,7 +48,7 @@ curl -sSfL -o glass.wav "$files/glass_breaking.wav"
 curl -sSfL -o explosion.mp3 "$files/Chunky%20Explosion.mp3"
 curl -sSfL -o tires.mp3 https://bigsoundbank.com/UPLOAD/mp3/2368.mp3
 curl -sSfL -o door.mp3 https://bigsoundbank.com/UPLOAD/mp3/1526.mp3
-curl -sSfL -o 0438.mp3 https://bigsoundbank.com/UPLOAD/mp3/0438.mp3
+for n in 0438 1289 3114 3115; do curl -sSfL -o "$n.mp3" "https://bigsoundbank.com/UPLOAD/mp3/$n.mp3"; done
 unzip -q breaking.zip -d breaking
 unzip -q cc100.zip -d cc100
 mkdir -p "$out"
@@ -72,5 +81,12 @@ render -i door.mp3 -af "atrim=0:1.3,afade=t=out:st=1.1:d=0.2,volume=13dB" "$out/
 render -i door.mp3 -af "atrim=3.05:3.85,asetpts=PTS-STARTPTS,afade=t=in:d=0.05,afade=t=out:st=0.6:d=0.2,volume=-1dB" "$out/door-close.mp3"
 
 render -i 0438.mp3 -af "atrim=0:1.4,asetpts=PTS-STARTPTS,afade=t=out:st=1:d=0.4" "$out/gunshot.mp3"
+
+# The rain's steady stretch, 2 to 30 s, whose last 2 s fade into the 2 s before it.
+ffmpeg -v error -y -i 1289.mp3 -filter_complex \
+  "[0]aformat=channel_layouts=mono,aresample=44100,asplit[a][b];[a]atrim=2:30,asetpts=PTS-STARTPTS,afade=t=out:st=26:d=2[body];[b]atrim=0:2,asetpts=PTS-STARTPTS,afade=t=in:d=2,adelay=26000[head];[body][head]amix=inputs=2:normalize=0:duration=first,volume=12dB,alimiter=limit=0.9" \
+  -codec:a libmp3lame -q:a 5 "$out/rain.mp3"
+render -i 3114.mp3 -af "atrim=0.6:10.5,asetpts=PTS-STARTPTS,afade=t=out:st=8:d=1.9,volume=4dB,alimiter=limit=0.95" "$out/thunder-1.mp3"
+render -i 3115.mp3 -af "atrim=0.8:12,asetpts=PTS-STARTPTS,afade=t=out:st=9:d=2.2,volume=4dB,alimiter=limit=0.95" "$out/thunder-2.mp3"
 
 ls -l "$out"

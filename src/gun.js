@@ -80,20 +80,20 @@ export function createGun(scene, loader, car) {
   }
 
   // Fires at world `target`, or where the pistol points without one, if the
-  // pistol is ready: snaps the aim to the target and returns the bullet's
-  // path, { origin, direction }.
+  // pistol is ready: turns the arm toward the target as far as it reaches,
+  // and returns the bullet's path, { origin, direction }. The bullet always
+  // flies to the target, even past where the arm can point.
   function fire(target) {
     if (!pistol || cooldown > 0) return null;
     cooldown = COOLDOWN;
     recoilTime = 0;
-    const { direction, bent } = target ? reach(target) : { direction: null, bent: true };
-    if (direction) shoulder.quaternion.copy(aimRotation(direction));
+    if (target) shoulder.quaternion.copy(aimRotation(reach(target).direction));
     gunArm.mixer.setTime(0);
     car.updateMatrixWorld(true);
     const origin = pistol.localToWorld(MUZZLE.clone());
-    const path = bent
-      ? new THREE.Vector3(0, 0, 1).transformDirection(pistol.matrixWorld)
-      : target.clone().sub(origin).normalize();
+    const path = target
+      ? target.clone().sub(origin).normalize()
+      : new THREE.Vector3(0, 0, 1).transformDirection(pistol.matrixWorld);
     flash.position.copy(origin);
     flash.intensity = 60;
     flare.position.copy(origin).addScaledVector(path, 0.12);

@@ -15,6 +15,8 @@ import { createDriveSound } from './drive-sound.js';
 import { createLamps } from './lamps.js';
 import { addTouchControls } from './touch.js';
 import { createGun } from './gun.js';
+import { createRain } from './rain.js';
+import { createBarrels } from './barrels.js';
 
 // Porsche paints offered on the start card, as their swatches look. The car is
 // painted darker, by PAINT_SHADE, because the studio lighting and tone mapping
@@ -106,6 +108,11 @@ const KEYS = {
   KeyA: 'left', ArrowLeft: 'left', KeyD: 'right', ArrowRight: 'right', Space: 'brake',
   KeyF: 'fire',
 };
+// How far an oil drum's blast reaches, in meters.
+const BLAST_RADIUS = 9;
+// Rain thins the haze to a gray wall FOG_RAIN to FOG_RAIN_FAR meters off.
+const FOG_RAIN = 15;
+const FOG_RAIN_FAR = 170;
 // The driver's eyes, in car space, behind the steering wheel.
 const DRIVER_EYE = new THREE.Vector3(-2.62, 0.93, -0.34);
 const ORBIT_FOV = 35;
@@ -169,6 +176,8 @@ sun.shadow.radius = 6;
 const sky = new THREE.HemisphereLight(0xffffff, 0x777777, DAY.sky);
 scene.add(sun, sun.target, sky);
 const lamps = createLamps();
+const rain = createRain(scene);
+let barrels = null; // the oil drums, placed once the track loads
 const driveSound = createDriveSound();
 
 const ground = createGround(renderer);
@@ -223,6 +232,7 @@ const help = document.getElementById('help');
 const driverBtn = document.getElementById('driver-btn');
 const chaseBtn = document.getElementById('chase-btn');
 const nightBtn = document.getElementById('night-btn');
+const rainBtn = document.getElementById('rain-btn');
 const gauge = createGauge();
 document.body.append(gauge.element);
 const wreckedCard = document.getElementById('wrecked');
@@ -317,6 +327,7 @@ function setChase(on) {
 // Brings the car back to its pit box, stopped.
 function park() {
   damage.reset();
+  barrels?.reset();
   wreckedCard.hidden = true;
   speed = 0;
   velocity.set(0, 0, 0);
@@ -377,13 +388,25 @@ function flash() {
 
 function setNight(on) {
   night = on;
-  const look = on ? NIGHT : DAY;
-  sun.intensity = look.sun;
-  sky.intensity = look.sky;
-  scene.environmentIntensity = look.environment;
-  scene.fog.color.copy(look.haze);
   document.body.classList.toggle('night', on);
   nightBtn.setAttribute('aria-pressed', String(on));
+}
+
+function setRain(on) {
+  rain.set(on);
+  rainBtn.setAttribute('aria-pressed', String(on));
+}
+
+// Day or night, darkened and closed in by rain.
+function light() {
+  const look = night ? NIGHT : DAY;
+  const gloom = 1 - 0.55 * rain.wet;
+  sun.intensity = look.sun * gloom;
+  sky.intensity = look.sky * (1 - 0.3 * rain.wet);
+  scene.environmentIntensity = look.environment * gloom;
+  scene.fog.color.copy(look.haze).multiplyScalar(1 - 0.3 * rain.wet);
+  scene.fog.near = THREE.MathUtils.lerp(60, FOG_RAIN, rain.wet);
+  scene.fog.far = THREE.MathUtils.lerp(450, FOG_RAIN_FAR, rain.wet);
 }
 
 const moveToward = (value, target, step) => (value < target ? Math.min(target, value + step) : Math.max(target, value - step));
@@ -395,7 +418,9 @@ function drive(dt) {
   // A turn key steers to full lock: the wheel's own lock when slow, and at
   // speed the angle whose turn the tires can hold. Let go and it recenters.
   const margin = THREE.MathUtils.mapLinear(THREE.MathUtils.clamp(Math.abs(speed), DRIFT_FROM, DRIFT_FULL), DRIFT_FROM, DRIFT_FULL, LOCK_MARGIN, DRIFT_MARGIN);
-  const grip = Math.atan((WHEELBASE * GRIP * margin) / Math.max(speed * speed, 1e-6)) * STEER_RATIO;
+  // Rain leaves the tires only part of their grip.
+  const tires = GRIP * rain.grip;
+  const grip = Math.atan((WHEELBASE * tires * margin) / Math.max(speed * speed, 1e-6)) * STEER_RATIO;
   if (turn) steerTarget = turn * Math.min(KEY_LOCK * STEER_RATIO, grip);
   else if (Math.abs(speed) > 0.5 && dragging === null) steerTarget = 0;
   const rate = Math.abs(steerTarget) > Math.abs(steer) ? STEER_IN : STEER_OUT;
@@ -432,7 +457,7 @@ function drive(dt) {
   // GRIP of sideways force. Past that the car slides, scrubbing off speed.
   const aim = velocity.dot(forward) < 0 ? forward.clone().negate() : forward;
   const slip = Math.atan2(velocity.clone().cross(aim).y, velocity.dot(aim));
-  const hold = (keys.has('brake') ? GRIP * HANDBRAKE_GRIP : GRIP) * dt / moving;
+  const hold = (keys.has('brake') ? tires * HANDBRAKE_GRIP : tires) * dt / moving;
   const turned = THREE.MathUtils.clamp(slip, -hold, hold);
   velocity.applyAxisAngle(THREE.Object3D.DEFAULT_UP, turned);
   const sliding = Math.abs(slip - turned);
@@ -482,11 +507,18 @@ function groundAt(p) {
 }
 const DOWN = new THREE.Vector3(0, -1, 0);
 
-// The first spot on the track along `line`, a ray, or 40 m along it.
+// The track's height below `p`, or null where there is none.
+function floorBelow(p) {
+  ray.set(new THREE.Vector3(p.x, p.y + 1, p.z), DOWN);
+  ray.far = 40;
+  return ray.intersectObjects(solid, false)[0]?.point.y ?? null;
+}
+
+// The first spot on the track or an oil drum along `line`, a ray, or 40 m along it.
 function struck(line) {
   ray.set(line.origin, line.direction);
   ray.far = 80;
-  return ray.intersectObjects(solid, false)[0]?.point ?? line.at(40, new THREE.Vector3());
+  return ray.intersectObjects([...solid, ...(barrels?.meshes ?? [])], false)[0]?.point ?? line.at(40, new THREE.Vector3());
 }
 
 // What the pistol aims at: in the driver's seat, wherever the driver looks
@@ -506,8 +538,9 @@ function shoot(screenRay) {
   ray.set(shot.origin, shot.direction);
   ray.far = 80;
   const hit = ray.intersectObjects(solid, false)[0];
-  if (hit) damage.ricochet(hit.point, hit.face.normal.clone().transformDirection(hit.object.matrixWorld));
-  gun.streak(shot.origin, hit?.point ?? shot.origin.clone().addScaledVector(shot.direction, 80));
+  const drum = barrels?.shoot(shot.origin, shot.direction, hit?.distance ?? 80);
+  if (hit && !drum) damage.ricochet(hit.point, hit.face.normal.clone().transformDirection(hit.object.matrixWorld));
+  gun.streak(shot.origin, drum ?? hit?.point ?? shot.origin.clone().addScaledVector(shot.direction, 80));
 }
 
 function centerSteering() {
@@ -566,6 +599,16 @@ loader.load('/models/track.glb', (gltf) => {
     solid.push(o);
   });
   scene.add(track);
+  track.updateMatrixWorld(true);
+  rain.setTrack(track);
+  barrels = createBarrels(scene, {
+    groundAt: floorBelow,
+    // A blast near the car hurts it and shoves it away.
+    onBlast: (center) => {
+      const push = damage.blast(center, BLAST_RADIUS);
+      if (push && !damage.wrecked) velocity.add(push);
+    },
+  });
 });
 loader.load(
   '/models/porsche-911.glb',
@@ -739,6 +782,7 @@ canvas.addEventListener('pointermove', (e) => {
 driverBtn.addEventListener('click', () => setDriver(!driver));
 chaseBtn.addEventListener('click', () => setChase(!chase));
 nightBtn.addEventListener('click', () => setNight(!night));
+rainBtn.addEventListener('click', () => setRain(!rain.on));
 addTouchControls(keys, () => (help.hidden = true));
 // The controls card shows until the first driving key or its button.
 document.getElementById('wreck-reset').addEventListener('click', () => document.getElementById('reset-btn').click());
@@ -778,6 +822,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyR' && !e.repeat) document.getElementById('reset-btn').click();
   if (e.code === 'KeyM' && !e.repeat) setMuted(!muted);
   if (e.code === 'KeyN' && !e.repeat) setNight(!night);
+  if (e.code === 'KeyT' && !e.repeat) setRain(!rain.on);
   if (!KEYS[e.code]) return;
   e.preventDefault();
   help.hidden = true;
@@ -833,6 +878,11 @@ renderer.setAnimationLoop(() => {
     gun.update(dt, { target: damage.wrecked ? null : aimTarget() });
   }
   lamps.update(dt, { night, braking: braking && !damage.wrecked, running: !damage.wrecked });
+  if (barrels) {
+    // Each drum the car knocks aside costs it some speed.
+    const struck = barrels.update(dt, { rig: damage.wrecked ? null : rig, velocity });
+    if (struck) velocity.multiplyScalar(0.88 ** struck);
+  }
   driveSound.update({ speed: damage.wrecked ? 0 : velocity.length(), slide: damage.wrecked ? 0 : slide });
 
 
@@ -887,6 +937,8 @@ renderer.setAnimationLoop(() => {
     controls.update();
   }
   damage.update(dt, camera);
+  rain.update(dt, { center: camera.position, tires: car ? TIRES.slice(2).map((p) => car.localToWorld(p.clone())) : [], velocity });
+  light();
   renderer.render(scene, camera);
 });
 
@@ -905,6 +957,7 @@ window.viewer = {
   steer: (radians) => { steerTarget = radians; updateFunctionList(); },
   flash,
   night: setNight,
+  rain: setRain,
   interior: setInterior,
   driver: setDriver,
   chase: setChase,

@@ -1,18 +1,27 @@
 import { load, play } from './sound.js';
 import * as THREE from 'three';
+import { createParticles } from './particles.js';
 
 // Crash damage. Each hard hit fills a meter, presses a crumpled dent into the
 // bodywork where the car struck, throws sparks and breaks nearby glass. As the
 // meter fills the car smokes, then burns; when it is full the car explodes and
 // throws its panels and wheels across the track. main.js reports wall hits
 // with hit(), calls update() every frame, and reset() puts the car back.
-// ricochet() throws sparks where a bullet strikes.
+// ricochet() throws sparks where a bullet strikes, and blast() sets off an
+// explosion elsewhere, such as an oil drum's, which dents and hurts the car
+// when it is close.
 const MAX_DAMAGE = 250;
 const SAFE_SPEED = 4; // m/s into a wall that leaves no mark
 const DAMAGE_PER_MS = 2.4; // meter points per m/s past SAFE_SPEED
 const GLASS_SPEED = 9; // m/s into a wall that breaks the glass near the hit
 const SMOKE_FROM = 90; // meter points
 const FIRE_FROM = 190;
+// A blast at the car's middle adds BLAST_DAMAGE meter points and shoves it
+// BLAST_PUSH m/s away, both less the further off it goes; its fire burns on
+// the ground for BLAST_BURN seconds.
+const BLAST_DAMAGE = 60;
+const BLAST_PUSH = 9;
+const BLAST_BURN = 6;
 // In car space: the engine under the rear lid, and the middle of the cabin.
 const ENGINE = new THREE.Vector3(-4.05, 0.72, 0);
 const CABIN = new THREE.Vector3(-2.3, 0.6, 0);
@@ -42,6 +51,7 @@ export function createDamage(scene, { onWreck }) {
   let glass = []; // panes that shatter
   const paints = new Map(); // each opaque material's own color, to char and restore
   const dents = []; // the last few hits, in car space, which smoke once the car is badly hurt
+  const fires = []; // { point, left }: where blasts left something burning, and for how long
   const debris = [];
   let level = 0;
   let cooldown = 0;
@@ -51,6 +61,7 @@ export function createDamage(scene, { onWreck }) {
   let fireDue = 0;
   let burn = 0;
   let blastAge = Infinity;
+  let blastSize = 1;
 
   function setCar(next) {
     ({ car, rig, parts } = next);
@@ -93,9 +104,37 @@ export function createDamage(scene, { onWreck }) {
     for (let i = 0; i < 6; i++) particles.emit(contact, randomDirection().multiplyScalar(0.8), DUST);
     shake = Math.max(shake, Math.min(0.5, speed / 40));
     play('crash.mp3', Math.min(1, speed / 22), rand(0.85, 1.1));
-    level = Math.min(MAX_DAMAGE, level + (speed - SAFE_SPEED) * DAMAGE_PER_MS);
+    wound((speed - SAFE_SPEED) * DAMAGE_PER_MS);
+  }
+
+  // Adds `points` to the meter, exploding the car once it is full.
+  function wound(points) {
+    level = Math.min(MAX_DAMAGE, level + points);
     meter.set(level / MAX_DAMAGE);
     if (level >= MAX_DAMAGE) explode();
+  }
+
+  // An explosion at `center` on the ground, such as an oil drum's, that
+  // reaches `radius` meters. A car within reach is dented on the side facing
+  // it, loses glass when close, and is hurt. Returns how it shoves the car, a
+  // world-space velocity in m/s, or null when the car is out of reach.
+  function blast(center, radius) {
+    boom(center, center.y, 0.75);
+    fires.push({ point: center.clone(), left: BLAST_BURN });
+    if (!car || wrecked) return null;
+    const away = car.localToWorld(CABIN.clone()).sub(center).setY(0);
+    const strength = 1 - away.length() / radius;
+    if (strength <= 0) return null;
+    const normal = away.normalize();
+    const contact = contactPoint(center, normal);
+    dent(contact, normal.clone().multiplyScalar(0.35 * strength), 0.7 + 0.8 * strength);
+    if (strength > 0.4) {
+      const broken = glass.filter((pane) => pane.visible && worldSphere(pane).distanceToPoint(contact) < 2 * strength);
+      for (const pane of broken) shatter(pane, normal);
+    }
+    shake = Math.max(shake, 0.5 + strength);
+    wound(BLAST_DAMAGE * strength);
+    return normal.multiplyScalar(BLAST_PUSH * strength);
   }
 
   // A bullet striking `point` on a surface facing along `normal`: sparks and
@@ -195,21 +234,28 @@ export function createDamage(scene, { onWreck }) {
         rest: false,
       });
     }
-    for (let i = 0; i < 50; i++) {
+    boom(center, floor, 1);
+    shake = 1.2;
+    play('glass.mp3', 0.5);
+  }
+
+  // A fireball, smoke, sparks, a flash of light and a shock ring on the
+  // ground at `floor`, `size` times as big as the car's own explosion.
+  function boom(center, floor, size) {
+    for (let i = 0; i < 50 * size; i++) {
       const dir = randomDirection();
-      particles.emit(center.clone().addScaledVector(dir, rand(0, 1.2)), dir.multiplyScalar(rand(3, 13)), { ...FIREBALL, grow: rand(5, 9) });
+      particles.emit(center.clone().addScaledVector(dir, rand(0, 1.2 * size)), dir.multiplyScalar(rand(3, 13) * size), { ...FIREBALL, size: 1.5 * size, grow: rand(5, 9) * size });
     }
-    for (let i = 0; i < 45; i++) {
+    for (let i = 0; i < 45 * size; i++) {
       const dir = randomDirection();
-      particles.emit(center.clone().addScaledVector(dir, rand(0, 2)), dir.multiplyScalar(rand(2, 7)).addScaledVector(UP, 3), { ...BLAST_SMOKE, life: rand(3, 6) });
+      particles.emit(center.clone().addScaledVector(dir, rand(0, 2 * size)), dir.multiplyScalar(rand(2, 7) * size).addScaledVector(UP, 3), { ...BLAST_SMOKE, life: rand(3, 6) });
     }
-    for (let i = 0; i < 70; i++) particles.emit(center, randomDirection().multiplyScalar(rand(8, 22)), { ...SPARK, life: rand(1, 2) });
+    for (let i = 0; i < 70 * size; i++) particles.emit(center, randomDirection().multiplyScalar(rand(8, 22) * size), { ...SPARK, life: rand(1, 2) });
     light.position.copy(center).addScaledVector(UP, 1);
     ring.position.copy(center).setY(floor + 0.05);
     blastAge = 0;
-    shake = 1.2;
-    play('explosion.mp3', 1);
-    play('glass.mp3', 0.5);
+    blastSize = size;
+    play('explosion.mp3', size);
   }
 
   function update(dt, camera) {
@@ -233,11 +279,19 @@ export function createDamage(scene, { onWreck }) {
       glow = (wrecked ? 25 : 8) * rand(0.7, 1);
       if (blastAge > 1) light.position.copy(car.localToWorld((wrecked ? CABIN : ENGINE).clone())).addScaledVector(UP, 0.8);
     }
+    for (const fire of fires) {
+      fire.left -= dt;
+      if (Math.random() < 14 * dt * Math.min(1, fire.left)) {
+        particles.emit(fire.point.clone().add(new THREE.Vector3(rand(-0.6, 0.6), 0.2, rand(-0.6, 0.6))), new THREE.Vector3(rand(-0.3, 0.3), 1.2, rand(-0.3, 0.3)), FIRE);
+        if (Math.random() < 0.4) particles.emit(fire.point.clone().setY(fire.point.y + 1.2), new THREE.Vector3(0, 1.4, 0), { ...BLACK_SMOKE, life: rand(2, 3) });
+      }
+    }
+    while (fires.length && fires[0].left <= 0) fires.shift();
     blastAge += dt;
-    light.intensity = 150 * Math.exp(-blastAge * 4) + glow;
+    light.intensity = 150 * blastSize * Math.exp(-blastAge * 4) + glow;
     ring.visible = blastAge < 1;
     if (ring.visible) {
-      ring.scale.setScalar(1 + blastAge * 30);
+      ring.scale.setScalar(1 + blastAge * 30 * blastSize);
       ring.material.opacity = 1 - blastAge;
     }
 
@@ -277,6 +331,7 @@ export function createDamage(scene, { onWreck }) {
     cooldown = 0;
     blastAge = Infinity;
     dents.length = 0;
+    fires.length = 0;
     particles.clear();
     shards.clear();
     light.intensity = 0;
@@ -313,6 +368,7 @@ export function createDamage(scene, { onWreck }) {
     repaint,
     hit,
     ricochet,
+    blast,
     update,
     reset,
     get wrecked() {
@@ -341,66 +397,6 @@ function floatCopy(attribute) {
   const copy = new THREE.BufferAttribute(new Float32Array(attribute.count * 3), 3);
   for (let i = 0; i < attribute.count; i++) copy.setXYZ(i, attribute.getX(i), attribute.getY(i), attribute.getZ(i));
   return copy;
-}
-
-// A pool of soft round sprites, reused oldest first.
-function createParticles(scene, count) {
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 64;
-  const ctx = canvas.getContext('2d');
-  const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
-  g.addColorStop(0, 'rgba(255,255,255,1)');
-  g.addColorStop(0.4, 'rgba(255,255,255,0.6)');
-  g.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 64, 64);
-  const texture = new THREE.CanvasTexture(canvas);
-  const pool = Array.from({ length: count }, () => {
-    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false }));
-    sprite.visible = false;
-    scene.add(sprite);
-    return { sprite, velocity: new THREE.Vector3(), from: new THREE.Color(), to: new THREE.Color() };
-  });
-  let next = 0;
-  return {
-    emit(position, velocity, o) {
-      const p = pool[next];
-      next = (next + 1) % count;
-      p.sprite.position.copy(position);
-      p.velocity.copy(velocity);
-      p.from.set(o.from);
-      p.to.set(o.to);
-      Object.assign(p, { age: 0, life: o.life, size: o.size, grow: o.grow ?? o.size, opacity: o.opacity, gravity: o.gravity ?? 0, drag: o.drag ?? 0 });
-      const material = p.sprite.material;
-      const blending = o.additive ? THREE.AdditiveBlending : THREE.NormalBlending;
-      if (material.blending !== blending) {
-        material.blending = blending;
-        material.needsUpdate = true;
-      }
-      material.rotation = Math.random() * Math.PI * 2;
-      p.sprite.visible = true;
-    },
-    update(dt) {
-      for (const p of pool) {
-        if (!p.sprite.visible) continue;
-        p.age += dt;
-        const t = p.age / p.life;
-        if (t >= 1) {
-          p.sprite.visible = false;
-          continue;
-        }
-        p.velocity.y -= p.gravity * dt;
-        p.velocity.multiplyScalar(Math.exp(-p.drag * dt));
-        p.sprite.position.addScaledVector(p.velocity, dt);
-        p.sprite.scale.setScalar(p.size + (p.grow - p.size) * t);
-        p.sprite.material.color.copy(p.from).lerp(p.to, t);
-        p.sprite.material.opacity = p.opacity * Math.min(1, t * 8) * (1 - t);
-      }
-    },
-    clear() {
-      for (const p of pool) p.sprite.visible = false;
-    },
-  };
 }
 
 // Glass shards that tumble to the ground and stay there.
